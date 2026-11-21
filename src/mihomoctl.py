@@ -811,11 +811,19 @@ def http_json(method, path, body=None, timeout=8):
                 "Authorization", f"Bearer {controller_secret}"
             )
 
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-        if not raw:
-            return None
-        return json.loads(raw.decode())
+    proxy_vars = (
+        "http_proxy", "https_proxy", "all_proxy",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    )
+    saved_env = {k: os.environ.pop(k) for k in proxy_vars if k in os.environ}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            if not raw:
+                return None
+            return json.loads(raw.decode())
+    finally:
+        os.environ.update(saved_env)
 
 
 def wait_api(timeout=20):
