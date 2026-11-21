@@ -13,6 +13,7 @@ _mihomoctl() {
         'sub:Manage subscription'
         'restart:Restart mihomo'
         'logs:Tail mihomo logs'
+        'rules:Manage overlay routing rules'
     )
 
     local -a group_commands
@@ -33,6 +34,10 @@ _mihomoctl() {
     local -a proxy_commands
     proxy_commands=(
         'test:Test proxy latency'
+        'import:Import proxy from link (e.g. VLESS)'
+        'add:Add proxy from link'
+        'list:List custom imported proxies'
+        'remove:Remove custom proxy'
     )
 
     local -a mode_values
@@ -44,9 +49,20 @@ _mihomoctl() {
 
     local -a sub_commands
     sub_commands=(
-        'set:Set subscription URL'
+        'list:List configured subscriptions'
+        'add:Add a subscription'
+        'use:Switch active subscription'
+        'remove:Remove a subscription'
+        'set:Set active subscription URL'
         'update:Download and apply subscription'
         'cycle:Set update interval'
+    )
+
+    local -a rules_commands
+    rules_commands=(
+        'list:List overlay rules'
+        'add:Add one or more overlay rules'
+        'clear:Clear all overlay rules'
     )
 
     _arguments -C \
@@ -82,10 +98,13 @@ _mihomoctl() {
                     ;;
                 sub)
                     _describe 'sub command' sub_commands
-                    if [[ $words[2] == "set" ]]; then
+                    if [[ $words[2] == "set" || $words[2] == "add" ]]; then
                         _arguments \
                             '*:subscription URL: '
                     fi
+                    ;;
+                rules)
+                    _describe 'rules command' rules_commands
                     ;;
             esac
             ;;

@@ -14,13 +14,15 @@ complete -c mihomoctl -n "__fish_use_subcommand" -a "disable" -d "Stop and disab
 complete -c mihomoctl -n "__fish_use_subcommand" -a "sub" -d "Manage subscription"
 complete -c mihomoctl -n "__fish_use_subcommand" -a "restart" -d "Restart mihomo"
 complete -c mihomoctl -n "__fish_use_subcommand" -a "logs" -d "Tail mihomo logs"
+complete -c mihomoctl -n "__fish_use_subcommand" -a "rules" -d "Manage overlay rules"
 
-# Native group, route, and proxy subcommands
+# Native group, route, proxy, and rules subcommands
 complete -c mihomoctl -n "__fish_seen_subcommand_from group; and not __fish_seen_subcommand_from list show select pin unpin" -a "list show select pin unpin"
 complete -c mihomoctl -n "__fish_seen_subcommand_from group; and __fish_seen_subcommand_from list" -l all -d "Include hidden groups"
 complete -c mihomoctl -n "__fish_seen_subcommand_from route; and not __fish_seen_subcommand_from status pick" -a "status pick"
-complete -c mihomoctl -n "__fish_seen_subcommand_from proxy; and not __fish_seen_subcommand_from test" -a "test" -d "Test proxy latency"
+complete -c mihomoctl -n "__fish_seen_subcommand_from proxy; and not __fish_seen_subcommand_from test import add list remove" -a "test import add list remove"
 complete -c mihomoctl -n "__fish_seen_subcommand_from proxy; and __fish_seen_subcommand_from test" -l all -d "Test all leaf proxies under group targets"
+complete -c mihomoctl -n "__fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from list add clear" -a "list add clear"
 
 # Host capture mode values
 complete -c mihomoctl -n "__fish_seen_subcommand_from mode" -a "tun" -d "Enable TUN capture"
@@ -28,6 +30,4 @@ complete -c mihomoctl -n "__fish_seen_subcommand_from mode" -a "proxy" -d "Disab
 complete -c mihomoctl -n "__fish_seen_subcommand_from mode" -a "inherit" -d "Inherit tun.enable from the subscription"
 
 # sub subcommands
-complete -c mihomoctl -n "__fish_seen_subcommand_from sub" -a "set" -d "Set subscription URL"
-complete -c mihomoctl -n "__fish_seen_subcommand_from sub" -a "update" -d "Download and apply subscription"
-complete -c mihomoctl -n "__fish_seen_subcommand_from sub" -a "cycle" -d "Set update interval"
+complete -c mihomoctl -n "__fish_seen_subcommand_from sub; and not __fish_seen_subcommand_from set update cycle add list use remove" -a "list add use remove set update cycle"

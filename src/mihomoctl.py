@@ -1,0 +1,2219 @@
+#!/usr/bin/env python3
+import argparse
+import copy
+import fcntl
+import getpass
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from contextlib import contextmanager
+
+import yaml
+
+ETC = Path(os.environ.get("MIHOMOCTL_ETC", "/etc/mihomo"))
+VAR = Path(os.environ.get("MIHOMOCTL_VAR", "/var/lib/mihomoctl"))
+
+SUB_URL = ETC / "sub.url"
+BASE_CFG = ETC / "base.yaml"
+CFG = ETC / "config.yaml"
+CAPTURE_MODE = ETC / "capture-mode"
+SUBS_FILE = ETC / "subscriptions.json"
+CUSTOM_PROXIES = ETC / "custom-proxies.yaml"
+EXTRA_RULES = ETC / "extra-rules.yaml"
+
+
+def subscriptions_file():
+    return ETC / "subscriptions.json"
+
+
+def custom_proxies_file():
+    return ETC / "custom-proxies.yaml"
+
+
+def extra_rules_file():
+    return ETC / "extra-rules.yaml"
+
+
+def load_subscriptions():
+    """Load subscriptions mapping, migrating from SUB_URL if missing."""
+    sfile = subscriptions_file()
+    if sfile.exists():
+        try:
+            data = json.loads(read_regular_text(sfile, 1024 * 1024))
+            if isinstance(data, dict):
+                subs = data.get("subscriptions", {})
+                active = data.get("active", "")
+                if isinstance(subs, dict):
+                    return {"active": active, "subscriptions": subs}
+        except Exception:
+            pass
+
+    # Backwards compatibility: seed from SUB_URL if it exists
+    sub_url_file = ETC / "sub.url"
+    if sub_url_file.exists():
+        try:
+            url = read_regular_text(sub_url_file, 8192).strip()
+            if url:
+                return {
+                    "active": "default",
+                    "subscriptions": {"default": {"url": url}},
+                }
+        except Exception:
+            pass
+
+    return {"active": "", "subscriptions": {}}
+
+
+def save_subscriptions(data):
+    """Save subscriptions mapping and keep SUB_URL in sync with active URL."""
+    need_root("saving subscriptions")
+    ETC.mkdir(parents=True, exist_ok=True, mode=0o700)
+    sfile = subscriptions_file()
+    atomic_write_text(sfile, json.dumps(data, indent=2) + "\n", mode=0o600)
+    active = data.get("active", "")
+    subs = data.get("subscriptions", {})
+    sub_url_file = ETC / "sub.url"
+    if active and active in subs and isinstance(subs[active], dict):
+        url = subs[active].get("url", "").strip()
+        if url:
+            atomic_write_text(sub_url_file, url + "\n", mode=0o600)
+
+
+def get_active_sub_info(target_name=None):
+    subs_data = load_subscriptions()
+    subs = subs_data.get("subscriptions", {})
+    name = target_name or subs_data.get("active", "")
+    if name and name in subs and isinstance(subs[name], dict):
+        return name, subs[name].get("url", "").strip()
+    if not name and subs:
+        first_name = next(iter(subs))
+        if isinstance(subs[first_name], dict):
+            return first_name, subs[first_name].get("url", "").strip()
+    # Check SUB_URL as fallback
+    try:
+        sub_url_file = ETC / "sub.url"
+        if sub_url_file.exists():
+            url = read_regular_text(sub_url_file, 8192).strip()
+            if url:
+                return "default", url
+    except OSError:
+        pass
+    return "", ""
+
+
+def load_custom_proxies():
+    """Load custom proxies from YAML file."""
+    cfile = custom_proxies_file()
+    if not cfile.exists():
+        return []
+    try:
+        data = load_yaml(cfile)
+        if isinstance(data, dict):
+            proxies = data.get("proxies")
+            if isinstance(proxies, list):
+                return [p for p in proxies if isinstance(p, dict)]
+        elif isinstance(data, list):
+            return [p for p in data if isinstance(p, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def save_custom_proxies(proxies):
+    """Save custom proxies atomically."""
+    need_root("saving custom proxies")
+    ETC.mkdir(parents=True, exist_ok=True, mode=0o700)
+    cfile = custom_proxies_file()
+    data = {"proxies": proxies}
+    atomic_write_text(cfile, dump_yaml(data), mode=0o600)
+
+
+def parse_vless_uri(uri: str) -> dict:
+    uri = uri.strip()
+    if not uri.lower().startswith("vless://"):
+        die("URI must start with vless://", EXIT_INVALID_INPUT)
+
+    parsed = urllib.parse.urlsplit(uri)
+    if not parsed.hostname:
+        die("missing server host in VLESS URI", EXIT_INVALID_INPUT)
+    if not parsed.username:
+        die("missing UUID in VLESS URI", EXIT_INVALID_INPUT)
+
+    port = parsed.port or 443
+    name = (
+        urllib.parse.unquote(parsed.fragment)
+        if parsed.fragment
+        else f"vless-{parsed.hostname}:{port}"
+    )
+
+    params = urllib.parse.parse_qs(parsed.query)
+
+    def get_p(key, default=None):
+        vals = params.get(key)
+        return vals[0] if vals else default
+
+    security = (get_p("security") or "").lower()
+    net_type = (get_p("type") or get_p("transport") or "tcp").lower()
+    flow = get_p("flow")
+    sni = get_p("sni") or get_p("servername")
+    fp = get_p("fp") or get_p("client-fingerprint")
+    pbk = get_p("pbk") or get_p("public-key")
+    sid = get_p("sid") or get_p("short-id")
+    spx = get_p("spx") or get_p("spiderx")
+    path = get_p("path")
+    host = get_p("host")
+    service_name = get_p("serviceName") or get_p("service_name")
+    alpn = get_p("alpn")
+    insecure = (get_p("insecure") or get_p("allowInsecure") or "").lower()
+
+    proxy = {
+        "name": name,
+        "type": "vless",
+        "server": parsed.hostname,
+        "port": int(port),
+        "uuid": parsed.username,
+        "network": net_type,
+        "udp": True,
+    }
+
+    if flow:
+        proxy["flow"] = flow
+
+    if security == "reality":
+        proxy["tls"] = True
+        reality_opts = {}
+        if pbk:
+            reality_opts["public-key"] = pbk
+        if sid:
+            reality_opts["short-id"] = sid
+        if spx:
+            reality_opts["spider-x"] = spx
+        proxy["reality-opts"] = reality_opts
+    elif security == "tls":
+        proxy["tls"] = True
+    else:
+        proxy["tls"] = False
+
+    if sni:
+        proxy["servername"] = sni
+
+    if fp:
+        proxy["client-fingerprint"] = fp
+
+    if alpn:
+        proxy["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
+
+    if insecure in ("1", "true"):
+        proxy["skip-cert-verify"] = True
+
+    if net_type == "ws":
+        ws_opts = {}
+        if path:
+            ws_opts["path"] = path
+        if host:
+            ws_opts["headers"] = {"Host": host}
+        if ws_opts:
+            proxy["ws-opts"] = ws_opts
+    elif net_type == "grpc":
+        grpc_opts = {}
+        if service_name:
+            grpc_opts["grpc-service-name"] = service_name
+        if grpc_opts:
+            proxy["grpc-opts"] = grpc_opts
+    elif net_type in ("h2", "http"):
+        h2_opts = {}
+        if path:
+            h2_opts["path"] = path
+        if host:
+            h2_opts["host"] = [h.strip() for h in host.split(",") if h.strip()]
+        if h2_opts:
+            proxy["h2-opts"] = h2_opts
+
+    return proxy
+
+CONTROLLER = os.environ.get("MIHOMOCTL_CONTROLLER", "http://127.0.0.1:9090").rstrip("/")
+DEFAULT_MIHOMO_BIN = Path(__file__).resolve().with_name("mihomo")
+MIHOMO_BIN = os.environ.get("MIHOMOCTL_MIHOMO_BIN") or (
+    str(DEFAULT_MIHOMO_BIN)
+    if DEFAULT_MIHOMO_BIN.exists()
+    else shutil.which("mihomo") or "/usr/local/bin/mihomo"
+)
+SYSTEMCTL = os.environ.get("MIHOMOCTL_SYSTEMCTL", "systemctl")
+TIMER_UNIT = Path(os.environ.get(
+    "MIHOMOCTL_TIMER_UNIT", "/etc/systemd/system/mihomo-update.timer"
+))
+MAX_SUBSCRIPTION_BYTES = 128 * 1024 * 1024
+
+# Exit codes
+EXIT_OK = 0
+EXIT_GENERAL = 1
+EXIT_NOT_FOUND = 2
+EXIT_API_DOWN = 3
+EXIT_AUTH_FAILED = 4
+EXIT_INVALID_INPUT = 5
+EXIT_DEPENDENCY = 6
+
+POLICY_GROUP_TYPES = {
+    "selector", "urltest", "fallback", "loadbalance", "relay",
+}
+SELECTOR_GROUP_TYPES = {"selector", "select"}
+PINNABLE_GROUP_TYPES = {"urltest", "fallback"}
+NON_TESTABLE_PROXIES = {
+    "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE",
+}
+_OPERATION_LOCK_FD = None
+
+
+def die(msg, code=EXIT_GENERAL):
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def need_root(action):
+    if os.geteuid() != 0:
+        die(f"{action} needs root. Run: sudo mihomoctl ...", EXIT_DEPENDENCY)
+
+
+@contextmanager
+def operation_lock():
+    """Serialize state/config mutations across CLI and timer processes."""
+    global _OPERATION_LOCK_FD
+    if _OPERATION_LOCK_FD is not None:
+        yield
+        return
+
+    VAR.mkdir(parents=True, exist_ok=True)
+    # Lock the directory inode itself. Unlike a user-writable lock path, it
+    # cannot be swapped for a symlink to a privileged file between root calls.
+    fd = os.open(
+        VAR,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _OPERATION_LOCK_FD = fd
+        yield
+    finally:
+        _OPERATION_LOCK_FD = None
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _stage_text(path, content, mode=0o600, preserve_owner=False):
+    """Write and fsync a temporary sibling of path, returning its Path."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temp_path, mode)
+
+        if preserve_owner and os.geteuid() == 0:
+            try:
+                owner = path.stat()
+            except FileNotFoundError:
+                owner = path.parent.stat()
+            os.chown(temp_path, owner.st_uid, owner.st_gid)
+        return temp_path
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_text(path, content, mode=0o600, preserve_owner=False):
+    """Atomically replace path with content and explicit permissions."""
+    path = Path(path)
+    temp_path = _stage_text(path, content, mode, preserve_owner)
+    try:
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def read_regular_text(path, max_bytes):
+    """Read a bounded regular file without following user-controlled symlinks."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        if metadata.st_size > max_bytes:
+            raise OSError(f"file is too large: {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = -1
+            content = stream.read(max_bytes + 1)
+            if len(content) > max_bytes:
+                raise OSError(f"file grew too large while reading: {path}")
+            return content
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def get_controller_secret(create=False):
+    """Read or create the local API credential shared by Mihomo and this CLI."""
+    secret_path = VAR / "controller.secret"
+    try:
+        secret = read_regular_text(secret_path, 4096).strip()
+        if secret:
+            return secret
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        if not create:
+            return ""
+        die(f"cannot read controller secret: {error}", EXIT_GENERAL)
+
+    if not create:
+        return ""
+
+    with operation_lock():
+        try:
+            secret = read_regular_text(secret_path, 4096).strip()
+        except FileNotFoundError:
+            secret = ""
+        except OSError as error:
+            die(f"cannot read controller secret: {error}", EXIT_GENERAL)
+        if not secret:
+            secret = secrets.token_urlsafe(32)
+            atomic_write_text(
+                secret_path,
+                secret + "\n",
+                mode=0o640,
+                preserve_owner=True,
+            )
+        return secret
+
+
+def load_yaml(path):
+    try:
+        content = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        die(f"{path} does not exist", EXIT_NOT_FOUND)
+    except OSError as error:
+        die(f"cannot read {path}: {error}", EXIT_GENERAL)
+    try:
+        data = yaml.safe_load(content) or {}
+    except yaml.YAMLError as error:
+        die(f"invalid YAML in {path}: {error}", EXIT_INVALID_INPUT)
+    if not isinstance(data, dict):
+        die(f"{path} is not a YAML object", EXIT_INVALID_INPUT)
+    return data
+
+
+def dump_yaml(data):
+    return yaml.safe_dump(
+        data,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+
+
+def save_yaml(path, data, mode=0o600):
+    atomic_write_text(path, dump_yaml(data), mode=mode)
+
+
+def controller_address():
+    parsed = urllib.parse.urlsplit(CONTROLLER)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        die(
+            "MIHOMOCTL_CONTROLLER must be an unauthenticated loopback HTTP URL",
+            EXIT_INVALID_INPUT,
+        )
+    return parsed.netloc
+
+
+def read_capture_mode():
+    """Return the explicit host capture override, or None to inherit."""
+    try:
+        value = read_regular_text(CAPTURE_MODE, 64).strip()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        die(f"cannot read {CAPTURE_MODE}: {error}", EXIT_GENERAL)
+    if value not in {"tun", "proxy"}:
+        die(
+            f"invalid {CAPTURE_MODE}: expected 'tun' or 'proxy'",
+            EXIT_INVALID_INPUT,
+        )
+    return value
+
+
+def _ip_network(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return ipaddress.ip_network(value.strip(), strict=False)
+    except ValueError:
+        return None
+
+
+def _subtract_networks(network, excluded_pools):
+    """Return CIDRs for ``network`` minus same-family fake-IP pools."""
+    fragments = [network]
+    for pool in excluded_pools:
+        if pool.version != network.version:
+            continue
+        remainder = []
+        for fragment in fragments:
+            if not fragment.overlaps(pool):
+                remainder.append(fragment)
+            elif fragment.subnet_of(pool):
+                continue
+            elif pool.subnet_of(fragment):
+                remainder.extend(fragment.address_exclude(pool))
+        fragments = remainder
+    return fragments
+
+
+def normalize_fake_ip_routes(cfg):
+    """Keep active fake-IP pools inside Mihomo's auto-routed TUN ranges.
+
+    Mihomo accepts a fake-IP pool covered by ``route-exclude-address`` but
+    sing-tun then removes that pool from its routing table. DNS succeeds while
+    application connections bypass the TUN and blackhole. Preserve every
+    non-overlapping part of each subscription exclusion instead of dropping
+    the whole CIDR.
+    """
+    tun = cfg.get("tun")
+    dns = cfg.get("dns")
+    if not isinstance(tun, dict) or not isinstance(dns, dict):
+        return cfg
+    if tun.get("enable") is not True or tun.get("auto-route") is not True:
+        return cfg
+    if dns.get("enable") is not True:
+        return cfg
+    if str(dns.get("enhanced-mode", "")).lower() != "fake-ip":
+        return cfg
+
+    pools = []
+    fake_ipv4 = _ip_network(dns.get("fake-ip-range", "198.18.0.1/16"))
+    if fake_ipv4 is not None and fake_ipv4.version == 4:
+        pools.append(fake_ipv4)
+    if cfg.get("ipv6") is True:
+        fake_ipv6 = _ip_network(dns.get("fake-ip-range6"))
+        if fake_ipv6 is not None and fake_ipv6.version == 6:
+            pools.append(fake_ipv6)
+    if not pools:
+        return cfg
+
+    for key in (
+        "route-exclude-address",
+        "inet4-route-exclude-address",
+        "inet6-route-exclude-address",
+    ):
+        values = tun.get(key)
+        if not isinstance(values, list):
+            continue
+        normalized = []
+        for value in values:
+            network = _ip_network(value)
+            if network is None:
+                normalized.append(value)
+                continue
+            fragments = _subtract_networks(network, pools)
+            if len(fragments) == 1 and fragments[0] == network:
+                normalized.append(value)
+            else:
+                normalized.extend(str(fragment) for fragment in fragments)
+        tun[key] = normalized
+
+    route_fields = (
+        "route-address",
+        "inet4-route-address",
+        "inet6-route-address",
+    )
+    parsed_routes = []
+    for key in route_fields:
+        values = tun.get(key)
+        if isinstance(values, list):
+            parsed_routes.extend(
+                network for value in values
+                if (network := _ip_network(value)) is not None
+            )
+
+    route_address = tun.get("route-address")
+    if route_address is None:
+        route_address = []
+    if isinstance(route_address, list):
+        route_address = list(route_address)
+        changed = False
+        for pool in pools:
+            same_family = [
+                route for route in parsed_routes if route.version == pool.version
+            ]
+            if same_family and not any(pool.subnet_of(route) for route in same_family):
+                route_address.append(str(pool))
+                parsed_routes.append(pool)
+                changed = True
+        if changed:
+            tun["route-address"] = route_address
+
+    return cfg
+
+
+def load_extra_rules():
+    """Return persistent overlay rules from extra-rules.yaml (empty if absent)."""
+    try:
+        content = read_regular_text(extra_rules_file(), 128 * 1024)
+    except (FileNotFoundError, PermissionError):
+        return []
+    except OSError as error:
+        die(f"cannot read {extra_rules_file()}: {error}", EXIT_GENERAL)
+    try:
+        data = yaml.safe_load(content)
+    except yaml.YAMLError as error:
+        die(f"invalid YAML in {extra_rules_file()}: {error}", EXIT_INVALID_INPUT)
+    if not isinstance(data, dict):
+        die(f"{extra_rules_file()} is not a YAML object", EXIT_INVALID_INPUT)
+    rules = data.get("rules")
+    if rules is None:
+        return []
+    if not isinstance(rules, list) or not all(
+        isinstance(rule, str) for rule in rules
+    ):
+        die(f"{extra_rules_file()} 'rules' must be a list of strings", EXIT_INVALID_INPUT)
+    return rules
+
+
+def merge_extra_rules(cfg):
+    """Prepend persistent overlay rules so they beat subscription rules."""
+    rules = load_extra_rules()
+    if not rules:
+        return cfg
+    current = cfg.get("rules")
+    if current is None:
+        cfg["rules"] = list(rules)
+    elif isinstance(current, list):
+        cfg["rules"] = list(rules) + current
+    else:
+        die(
+            "cannot merge overlay rules: subscription 'rules' is not a list",
+            EXIT_INVALID_INPUT,
+        )
+    return cfg
+
+
+def build_config(base_cfg, controller_secret="", capture_mode=None, custom_proxies=None):
+    """Apply deployment settings and native cross-field safety invariants."""
+    cfg = copy.deepcopy(base_cfg)
+    cfg["external-controller"] = controller_address()
+    cfg["secret"] = controller_secret
+    if capture_mode is not None:
+        if capture_mode not in {"tun", "proxy"}:
+            die("capture mode must be: tun, proxy, or inherit", EXIT_INVALID_INPUT)
+        tun = cfg.get("tun")
+        if tun is None:
+            tun = {}
+        elif not isinstance(tun, dict):
+            die(
+                "cannot override tun.enable because subscription 'tun' is not an object",
+                EXIT_INVALID_INPUT,
+            )
+        else:
+            tun = copy.deepcopy(tun)
+        tun["enable"] = capture_mode == "tun"
+        cfg["tun"] = tun
+
+    if custom_proxies is None:
+        custom_proxies = load_custom_proxies()
+
+    if custom_proxies:
+        existing_proxies = cfg.get("proxies")
+        if not isinstance(existing_proxies, list):
+            existing_proxies = []
+            cfg["proxies"] = existing_proxies
+
+        existing_names = {p.get("name") for p in existing_proxies if isinstance(p, dict)}
+        for cp in custom_proxies:
+            cname = cp.get("name")
+            if cname in existing_names:
+                cfg["proxies"] = [
+                    copy.deepcopy(cp)
+                    if (isinstance(p, dict) and p.get("name") == cname)
+                    else p
+                    for p in cfg["proxies"]
+                ]
+            else:
+                cfg["proxies"].append(copy.deepcopy(cp))
+
+        proxy_groups = cfg.get("proxy-groups")
+        if isinstance(proxy_groups, list):
+            for group in proxy_groups:
+                if not isinstance(group, dict):
+                    continue
+                gtype = str(group.get("type", "")).lower()
+                if gtype in SELECTOR_GROUP_TYPES:
+                    gproxies = group.setdefault("proxies", [])
+                    if isinstance(gproxies, list):
+                        for cp in custom_proxies:
+                            cname = cp.get("name")
+                            if cname and cname not in gproxies:
+                                gproxies.append(cname)
+
+    cfg = merge_extra_rules(cfg)
+    return normalize_fake_ip_routes(cfg)
+
+
+def validate_config(path):
+    subprocess.run(
+        [MIHOMO_BIN, "-t", "-d", str(ETC), "-f", str(path)],
+        check=True,
+    )
+
+
+def install_generated_config(cfg):
+    """Validate a staged config before atomically replacing config.yaml."""
+    with operation_lock():
+        ETC.mkdir(parents=True, exist_ok=True, mode=0o700)
+        staged = _stage_text(CFG, dump_yaml(cfg), mode=0o600)
+        try:
+            validate_config(staged)
+            os.replace(staged, CFG)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def install_subscription(content, data, controller_secret=None):
+    """Validate subscription-derived config before replacing active files."""
+    with operation_lock():
+        if controller_secret is None:
+            controller_secret = get_controller_secret(create=True)
+        cfg = build_config(data, controller_secret, read_capture_mode())
+        ETC.mkdir(parents=True, exist_ok=True, mode=0o700)
+        staged_base = _stage_text(BASE_CFG, content, mode=0o600)
+        staged_cfg = _stage_text(CFG, dump_yaml(cfg), mode=0o600)
+        backups = {}
+        replaced = []
+        try:
+            validate_config(staged_cfg)
+            for target in (BASE_CFG, CFG):
+                if target.exists():
+                    backups[target] = _stage_text(
+                        target,
+                        target.read_text(encoding="utf-8"),
+                        mode=0o600,
+                    )
+                else:
+                    backups[target] = None
+
+            os.replace(staged_base, BASE_CFG)
+            replaced.append(BASE_CFG)
+            os.replace(staged_cfg, CFG)
+            replaced.append(CFG)
+        except Exception:
+            for target in reversed(replaced):
+                backup = backups.get(target)
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, target)
+            raise
+        finally:
+            staged_base.unlink(missing_ok=True)
+            staged_cfg.unlink(missing_ok=True)
+            for backup in backups.values():
+                if backup is not None:
+                    backup.unlink(missing_ok=True)
+
+
+def generate_config(base_cfg=None):
+    need_root("generating config")
+
+    with operation_lock():
+        base_cfg = load_yaml(BASE_CFG) if base_cfg is None else base_cfg
+        cfg = build_config(
+            base_cfg,
+            get_controller_secret(create=True),
+            read_capture_mode(),
+        )
+        install_generated_config(cfg)
+
+    print(f"generated {CFG}")
+
+
+def snapshot_runtime_files():
+    """Capture files that must roll back together after a failed restart."""
+    snapshots = {}
+    specs = (
+        (BASE_CFG, 0o600, False),
+        (CFG, 0o600, False),
+        (CAPTURE_MODE, 0o600, False),
+        (subscriptions_file(), 0o600, False),
+        (custom_proxies_file(), 0o600, False),
+        (extra_rules_file(), 0o600, False),
+        (VAR / "controller.secret", 0o640, True),
+    )
+    for path, mode, preserve_owner in specs:
+        try:
+            content = read_regular_text(path, 128 * 1024 * 1024)
+        except (FileNotFoundError, PermissionError):
+            content = None
+        snapshots[path] = (content, mode, preserve_owner)
+    return snapshots
+
+
+def restore_runtime_files(snapshots):
+    for path, (content, mode, preserve_owner) in snapshots.items():
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic_write_text(
+                path,
+                content,
+                mode=mode,
+                preserve_owner=preserve_owner,
+            )
+
+
+def http_json(method, path, body=None, timeout=8):
+    controller_address()
+    url = CONTROLLER + path
+    data = None
+    headers = {}
+
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode()
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    controller = urllib.parse.urlsplit(CONTROLLER)
+    if controller.hostname in {"127.0.0.1", "localhost", "::1"}:
+        controller_secret = get_controller_secret(create=False)
+        if controller_secret:
+            # urllib does not copy unredirected headers to redirect requests.
+            req.add_unredirected_header(
+                "Authorization", f"Bearer {controller_secret}"
+            )
+
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        if not raw:
+            return None
+        return json.loads(raw.decode())
+
+
+def wait_api(timeout=20):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            return http_json("GET", "/version")
+        except urllib.error.HTTPError as error:
+            code = error.code
+            error.close()
+            if code in {401, 403}:
+                die(
+                    "mihomo API rejected controller.secret; regenerate config",
+                    EXIT_AUTH_FAILED,
+                )
+            die(f"mihomo API returned HTTP {code}", EXIT_API_DOWN)
+        except Exception as e:
+            last = e
+            time.sleep(0.5)
+    die(f"mihomo API is not responding at {CONTROLLER}: {last}", EXIT_API_DOWN)
+
+
+def get_groups(wait=True):
+    """Return policy groups keyed by name from Mihomo's native /group API."""
+    if wait:
+        wait_api()
+    data = http_json("GET", "/group")
+    items = data.get("proxies") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        die("bad /group response", EXIT_API_DOWN)
+
+    groups = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if isinstance(name, str) and name:
+            groups[name] = item
+    return groups
+
+
+def get_runtime_group(name):
+    path = "/group/" + urllib.parse.quote(name, safe="")
+    obj = http_json("GET", path)
+    if not isinstance(obj, dict):
+        die(f"bad runtime group response for: {name}", EXIT_API_DOWN)
+    return obj
+
+
+def group_members(obj):
+    fallback = []
+    for key in ("all", "proxies"):
+        val = obj.get(key)
+        if isinstance(val, list) and val:
+            return val
+        if isinstance(val, list):
+            fallback = val
+    return fallback
+
+
+def group_type(obj):
+    value = str(obj.get("type", "")).lower() if isinstance(obj, dict) else ""
+    return re.sub(r"[^a-z0-9]", "", value)
+
+
+def is_group(obj):
+    if not isinstance(obj, dict):
+        return False
+    if any(isinstance(obj.get(key), list) for key in ("all", "proxies")):
+        return True
+    return group_type(obj) in POLICY_GROUP_TYPES
+
+
+def is_selector(obj):
+    return is_group(obj) and group_type(obj) in SELECTOR_GROUP_TYPES
+
+
+def is_pinnable_group(obj):
+    return is_group(obj) and group_type(obj) in PINNABLE_GROUP_TYPES
+
+
+def visible_groups(groups, include_hidden=False):
+    return [
+        (name, obj)
+        for name, obj in groups.items()
+        if include_hidden or not bool(obj.get("hidden"))
+    ]
+
+
+def get_group_or_die(name, groups):
+    obj = groups.get(name)
+    if not is_group(obj):
+        die(f"not a policy group: {name}", EXIT_NOT_FOUND)
+    return obj
+
+
+def validate_group_member(group, member, groups):
+    obj = get_group_or_die(group, groups)
+    if member not in group_members(obj):
+        die(
+            f"{member!r} is not an immediate member of {group!r}",
+            EXIT_INVALID_INPUT,
+        )
+    return obj
+
+
+def put_group_member(group, member):
+    path = "/proxies/" + urllib.parse.quote(group, safe="")
+    http_json("PUT", path, {"name": member})
+
+
+def delete_group_pin(group):
+    path = "/proxies/" + urllib.parse.quote(group, safe="")
+    http_json("DELETE", path)
+
+
+def get_group_leaf_proxies(group, groups):
+    """Expand immediate group edges into unique, testable leaf proxies."""
+    get_group_or_die(group, groups)
+    leaves = []
+    seen_leaves = set()
+
+    def visit(name, ancestors):
+        if name in NON_TESTABLE_PROXIES or name in ancestors:
+            return
+        obj = groups.get(name)
+        if is_group(obj):
+            for member in group_members(obj):
+                visit(member, ancestors | {name})
+            return
+        if name not in seen_leaves:
+            seen_leaves.add(name)
+            leaves.append(name)
+
+    visit(group, set())
+    if not leaves:
+        die(f"group has no testable leaf proxies: {group}", EXIT_NOT_FOUND)
+    return leaves
+
+
+def active_group_resolution(name, groups):
+    """Resolve current ``now`` edges without pretending this is one global route."""
+    chain = []
+    seen = set()
+    current = name
+    terminal = None
+
+    while True:
+        if current in seen:
+            terminal = f"cycle:{current}"
+            break
+        seen.add(current)
+        chain.append(current)
+
+        obj = groups.get(current)
+        if not is_group(obj):
+            break
+
+        members = group_members(obj)
+        now = obj.get("now")
+        if not isinstance(now, str) or not now:
+            if group_type(obj) == "loadbalance":
+                terminal = "per-request"
+            else:
+                terminal = "no-active-edge"
+            break
+        if now not in members:
+            chain.append(now)
+            terminal = "inconsistent-runtime-edge"
+            break
+        current = now
+
+    return chain, terminal
+
+
+def format_group_resolution(name, obj, groups):
+    chain, terminal = active_group_resolution(name, groups)
+    flags = [str(obj.get("type", "unknown"))]
+    if obj.get("hidden"):
+        flags.append("hidden")
+    if is_pinnable_group(obj):
+        fixed = obj.get("fixed")
+        flags.append(f"pinned={fixed}" if fixed else "auto")
+    suffix = f" [{terminal}]" if terminal else ""
+    return f"{' -> '.join(chain)}  ({', '.join(flags)}){suffix}"
+
+
+def fzf_select(items, prompt):
+    if shutil.which("fzf"):
+        p = subprocess.run(
+            ["fzf", "--prompt", prompt],
+            input="\n".join(items) + "\n",
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+        # Display prefixes carry state; only remove fzf's line terminator.
+        result = p.stdout.rstrip("\r\n")
+        return result if result else None
+    else:
+        for i, item in enumerate(items, 1):
+            print(f"{i:2d}) {item}")
+        try:
+            idx = int(input("number: "))
+            if 1 <= idx <= len(items):
+                return items[idx - 1]
+        except (ValueError, EOFError):
+            pass
+        return None
+
+
+def fzf_select_value(options, prompt):
+    """Select from ``(display, value)`` pairs without parsing display text."""
+    result = fzf_select([display for display, _ in options], prompt)
+    if result is None:
+        return None
+    for display, value in options:
+        if display == result:
+            return value
+    return None
+
+
+def test_proxy_latency(name):
+    """Returns latency in ms or None on timeout."""
+    try:
+        path = f"/proxies/{urllib.parse.quote(name, safe='')}/delay"
+        params = urllib.parse.urlencode({
+            "timeout": 5000,
+            "url": "http://www.gstatic.com/generate_204",
+        })
+        data = http_json("GET", f"{path}?{params}")
+        return data.get("delay") if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def effective_leaf_proxy(name, groups):
+    chain, terminal = active_group_resolution(name, groups)
+    if terminal:
+        die(f"cannot resolve {name!r} to one proxy: {terminal}", EXIT_NOT_FOUND)
+    return chain[-1]
+
+
+def cmd_proxy_test(args):
+    groups = get_groups()
+    targets = []
+    for name in args.targets:
+        if name in groups:
+            resolved = (
+                get_group_leaf_proxies(name, groups)
+                if args.all
+                else [effective_leaf_proxy(name, groups)]
+            )
+        else:
+            resolved = [name]
+        for target in resolved:
+            if target not in targets and target not in NON_TESTABLE_PROXIES:
+                targets.append(target)
+
+    if not targets:
+        die("no testable proxies", EXIT_NOT_FOUND)
+
+    results = []
+    print(f"\n  Testing {len(targets)} prox{'y' if len(targets) == 1 else 'ies'}...")
+    for index, target in enumerate(targets, 1):
+        sys.stdout.write(f"\r  [{index}/{len(targets)}] {target}...")
+        sys.stdout.flush()
+        results.append((target, test_proxy_latency(target)))
+    sys.stdout.write("\r" + " " * 70 + "\r")
+    sys.stdout.flush()
+
+    results.sort(key=lambda item: (
+        item[1] is None,
+        item[1] if item[1] is not None else float("inf"),
+        item[0],
+    ))
+    print(f"\n  {'proxy':<40} {'latency':>10}")
+    print(f"  {'-'*52}")
+    for target, latency in results:
+        latency_text = f"{latency}ms" if latency is not None else "timeout"
+        print(f"  {target:<40} {latency_text:>10}")
+    print()
+
+
+def cmd_proxy_import(args):
+    need_root("importing proxy")
+    if getattr(args, "uri", None):
+        uri = args.uri.strip()
+    else:
+        if sys.stdin.isatty():
+            uri = input("Paste VLESS share link: ").strip()
+        else:
+            die("VLESS URI required", EXIT_INVALID_INPUT)
+
+    if not uri.lower().startswith("vless://"):
+        die("only vless:// links are supported at this time", EXIT_INVALID_INPUT)
+
+    proxy = parse_vless_uri(uri)
+    if getattr(args, "name", None):
+        proxy["name"] = args.name.strip()
+
+    # Pre-validate proxy syntax using mihomo -t
+    staged = _stage_text(CFG, dump_yaml({"proxies": [proxy]}), mode=0o600)
+    try:
+        validate_config(staged)
+    except subprocess.CalledProcessError as err:
+        die(f"mihomo rejected the proxy configuration: {err}", EXIT_INVALID_INPUT)
+    finally:
+        staged.unlink(missing_ok=True)
+
+    with operation_lock():
+        snapshots = snapshot_runtime_files()
+        proxies = load_custom_proxies()
+        proxies = [p for p in proxies if p.get("name") != proxy["name"]]
+        proxies.append(proxy)
+        save_custom_proxies(proxies)
+
+        if BASE_CFG.exists():
+            was_active = service_is_active()
+            try:
+                generate_config()
+                if was_active:
+                    reload_runtime_config()
+            except Exception:
+                restore_runtime_files(snapshots)
+                raise
+
+    print(f"imported proxy: {proxy['name']} ({proxy['type']}, {proxy['server']}:{proxy['port']})")
+
+
+def cmd_proxy_list(args):
+    proxies = load_custom_proxies()
+    if not proxies:
+        print("No custom proxies imported. Run: sudo mihomoctl proxy import <uri>")
+        return
+
+    print(f"\n  {'NAME':<30} {'TYPE':<10} {'SERVER:PORT'}")
+    print(f"  {'-'*60}")
+    for p in proxies:
+        name = p.get("name", "unknown")
+        ptype = p.get("type", "unknown")
+        endpoint = f"{p.get('server', '')}:{p.get('port', '')}"
+        print(f"  {name:<30} {ptype:<10} {endpoint}")
+    print()
+
+
+def cmd_proxy_remove(args):
+    need_root("removing custom proxy")
+    name = args.name.strip()
+    with operation_lock():
+        proxies = load_custom_proxies()
+        filtered = [p for p in proxies if p.get("name") != name]
+        if len(filtered) == len(proxies):
+            die(f"proxy '{name}' not found in custom proxies", EXIT_NOT_FOUND)
+
+        snapshots = snapshot_runtime_files()
+        save_custom_proxies(filtered)
+
+        if BASE_CFG.exists():
+            was_active = service_is_active()
+            try:
+                generate_config()
+                if was_active:
+                    reload_runtime_config()
+            except Exception:
+                restore_runtime_files(snapshots)
+                raise
+
+    print(f"removed proxy: {name}")
+
+
+def cmd_group_list(args):
+    groups = get_groups()
+    items = visible_groups(groups, include_hidden=args.all)
+    if not items:
+        die("no policy groups found", EXIT_NOT_FOUND)
+    for name, obj in items:
+        print(f"  {format_group_resolution(name, obj, groups)}")
+
+
+def cmd_group_show(args):
+    groups = get_groups()
+    obj = get_group_or_die(args.group, groups)
+    print(format_group_resolution(args.group, obj, groups))
+    print("  members:")
+    current = obj.get("now")
+    for member in group_members(obj):
+        marker = "*" if member == current else " "
+        child = groups.get(member)
+        child_type = f" ({child.get('type')})" if is_group(child) else ""
+        print(f"   {marker} {member}{child_type}")
+
+
+def cmd_group_select(args):
+    groups = get_groups()
+    obj = validate_group_member(args.group, args.member, groups)
+    if not is_selector(obj):
+        die(f"group is not a Selector: {args.group}", EXIT_INVALID_INPUT)
+    put_group_member(args.group, args.member)
+    current = get_runtime_group(args.group)
+    if current.get("now") != args.member:
+        die(f"Mihomo did not select {args.member!r} in {args.group!r}", EXIT_GENERAL)
+    print(f"selected: {args.group} -> {args.member}")
+
+
+def cmd_group_pin(args):
+    groups = get_groups()
+    obj = validate_group_member(args.group, args.member, groups)
+    if not is_pinnable_group(obj):
+        die(
+            f"group is not pinnable URLTest/Fallback: {args.group}",
+            EXIT_INVALID_INPUT,
+        )
+    put_group_member(args.group, args.member)
+    current = get_runtime_group(args.group)
+    if current.get("fixed") != args.member:
+        die(f"Mihomo did not pin {args.member!r} in {args.group!r}", EXIT_GENERAL)
+    print(f"pinned: {args.group} -> {args.member}")
+
+
+def cmd_group_unpin(args):
+    groups = get_groups()
+    obj = get_group_or_die(args.group, groups)
+    if not is_pinnable_group(obj):
+        die(
+            f"group is not pinnable URLTest/Fallback: {args.group}",
+            EXIT_INVALID_INPUT,
+        )
+    delete_group_pin(args.group)
+    current = get_runtime_group(args.group)
+    if current.get("fixed"):
+        die(f"Mihomo did not return {args.group!r} to automatic mode", EXIT_GENERAL)
+    print(f"automatic: {args.group}")
+
+
+def structural_route_roots(groups):
+    incoming = set()
+    for name, obj in groups.items():
+        if name == "GLOBAL":
+            continue
+        incoming.update(member for member in group_members(obj) if member in groups)
+    return [name for name in groups if name != "GLOBAL" and name not in incoming]
+
+
+def discover_route_roots(groups, config, rules=None):
+    mode = str(config.get("mode", "rule")).lower()
+    if mode == "direct":
+        return ["DIRECT"]
+    if mode == "global":
+        return ["GLOBAL"]
+
+    roots = []
+    if isinstance(rules, list):
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            extra = rule.get("extra")
+            if isinstance(extra, dict) and extra.get("disabled"):
+                continue
+            target = rule.get("proxy")
+            if isinstance(target, str) and target and target not in roots:
+                roots.append(target)
+    return roots or structural_route_roots(groups)
+
+
+def get_route_roots(groups):
+    config = http_json("GET", "/configs")
+    if not isinstance(config, dict):
+        die("bad /configs response", EXIT_API_DOWN)
+    rules = None
+    if str(config.get("mode", "rule")).lower() == "rule":
+        try:
+            response = http_json("GET", "/rules")
+            if isinstance(response, dict) and isinstance(response.get("rules"), list):
+                rules = response["rules"]
+        except Exception as error:
+            print(
+                f"warning: cannot read /rules; using structural roots: {error}",
+                file=sys.stderr,
+            )
+    return discover_route_roots(groups, config, rules)
+
+
+def plan_route_selection(root, groups):
+    """Collect Selector edges without changing runtime state."""
+    edges = []
+    current = root
+    seen = set()
+
+    while True:
+        if current in seen:
+            die(f"cycle while traversing route at: {current}", EXIT_INVALID_INPUT)
+        seen.add(current)
+        obj = groups.get(current)
+        if not is_selector(obj):
+            return edges
+
+        members = group_members(obj)
+        if not members:
+            die(f"Selector has no members: {current}", EXIT_NOT_FOUND)
+
+        if len(members) == 1:
+            member = members[0]
+        else:
+            options = []
+            now = obj.get("now")
+            for member_name in members:
+                child = groups.get(member_name)
+                child_type = (
+                    f"  ({child.get('type')})" if is_group(child) else ""
+                )
+                marker = "* " if member_name == now else "  "
+                options.append((f"{marker}{member_name}{child_type}", member_name))
+            member = fzf_select_value(options, f"{current}> ")
+            if member is None:
+                raise SystemExit(EXIT_OK)
+
+        if obj.get("now") != member:
+            edges.append((current, member))
+        child = groups.get(member)
+        if not is_selector(child):
+            return edges
+        current = member
+
+
+def apply_route_selection(edges, groups):
+    """Apply validated Selector edges deepest-first; core owns persistence."""
+    for group, member in edges:
+        obj = validate_group_member(group, member, groups)
+        if not is_selector(obj):
+            die(f"route edge is not a Selector: {group}", EXIT_INVALID_INPUT)
+
+    applied = []
+    try:
+        for group, member in reversed(edges):
+            put_group_member(group, member)
+            applied.append((group, member))
+    except Exception:
+        if applied:
+            rendered = ", ".join(f"{group}->{member}" for group, member in applied)
+            print(
+                f"warning: route update was partial; applied: {rendered}",
+                file=sys.stderr,
+            )
+        raise
+
+    for group, member in applied:
+        current = get_runtime_group(group)
+        if current.get("now") != member:
+            die(f"Mihomo did not select {member!r} in {group!r}", EXIT_GENERAL)
+
+
+def cmd_route_status(args):
+    groups = get_groups()
+    roots = args.roots or get_route_roots(groups)
+    if not roots:
+        die("no route roots found", EXIT_NOT_FOUND)
+    for root in roots:
+        chain, terminal = active_group_resolution(root, groups)
+        suffix = f" [{terminal}]" if terminal else ""
+        print(f"  {' -> '.join(chain)}{suffix}")
+
+
+def cmd_route_pick(args):
+    groups = get_groups()
+    if args.root:
+        root = args.root
+    else:
+        roots = [root for root in get_route_roots(groups) if root in groups]
+        if not roots:
+            die("no selectable route roots found", EXIT_NOT_FOUND)
+        if len(roots) == 1:
+            root = roots[0]
+        else:
+            options = []
+            for root_name in roots:
+                obj = groups[root_name]
+                options.append((format_group_resolution(root_name, obj, groups), root_name))
+            root = fzf_select_value(options, "route root> ")
+            if root is None:
+                raise SystemExit(EXIT_OK)
+
+    if root not in groups:
+        die(f"route root is not a policy group: {root}", EXIT_NOT_FOUND)
+    edges = plan_route_selection(root, groups)
+    if not edges:
+        print("route selection unchanged")
+        return
+    apply_route_selection(edges, groups)
+    print("selected route:")
+    chain, terminal = active_group_resolution(root, get_groups(wait=False))
+    suffix = f" [{terminal}]" if terminal else ""
+    print(f"  {' -> '.join(chain)}{suffix}")
+
+
+def cmd_enable(args):
+    need_root("enabling mihomo")
+    with operation_lock():
+        generate_config()
+        subprocess.run(
+            [SYSTEMCTL, "enable", "--now", "mihomo.service"], check=True
+        )
+    print("mihomo enabled and started")
+
+
+def cmd_disable(args):
+    need_root("disabling mihomo")
+    with operation_lock():
+        subprocess.run(
+            [SYSTEMCTL, "disable", "--now", "mihomo.service"], check=True
+        )
+    print("mihomo stopped and disabled")
+
+
+def redact_url(url):
+    """Show only subscription origin; paths and query strings often hold tokens."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme in {"http", "https"} and parsed.hostname:
+        host = parsed.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            return "configured"
+        if port:
+            host = f"{host}:{port}"
+        return f"{parsed.scheme}://{host}/…"
+    return "configured"
+
+
+def print_subscription_status():
+    try:
+        active_name, sub_url = get_active_sub_info()
+    except PermissionError:
+        print("  url:        \033[33mconfigured (root-only)\033[0m")
+        return
+    except OSError as error:
+        print(f"  url:        \033[31munreadable ({error})\033[0m")
+        return
+
+    if not sub_url:
+        print("  url:        \033[33mnot set\033[0m")
+        return
+
+    if active_name:
+        print(f"  active:     \033[1m{active_name}\033[0m")
+    print(f"  url:        {redact_url(sub_url)}")
+    try:
+        age_hours = (time.time() - BASE_CFG.stat().st_mtime) / 3600
+    except FileNotFoundError:
+        print("  last update: \033[33mnever (run: sudo mihomoctl sub update)\033[0m")
+        return
+    except OSError as error:
+        print(f"  last update: \033[33munavailable ({error})\033[0m")
+        return
+
+    if age_hours > 24:
+        print(
+            f"  last update: \033[33m{int(age_hours)}h ago "
+            "(run: sudo mihomoctl sub update)\033[0m"
+        )
+    elif age_hours < 1:
+        print(f"  last update: {int(age_hours * 60)}m ago")
+    else:
+        print(f"  last update: {int(age_hours)}h ago")
+
+
+def cmd_status(args):
+    # Service section
+    print("\033[1m── Service ──────────────\033[0m")
+    try:
+        subprocess.run(
+            [SYSTEMCTL, "is-active", "--quiet", "mihomo.service"],
+            check=True,
+        )
+        print("  status:     \033[32mactive\033[0m")
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        print("  status:     \033[31minactive\033[0m")
+
+    try:
+        version_data = http_json("GET", "/version")
+        version = version_data.get("version", "unknown") if isinstance(version_data, dict) else "unknown"
+        print(f"  version:    {version}")
+    except Exception:
+        print("  version:    \033[31munknown (API down)\033[0m")
+
+    # Subscription section
+    print()
+    print("\033[1m── Subscription ─────────\033[0m")
+    print_subscription_status()
+
+    # Routing section
+    print()
+    print("\033[1m── Routing ──────────────\033[0m")
+    try:
+        groups = get_groups(wait=False)
+        roots = get_route_roots(groups)
+        if roots:
+            for root in roots:
+                chain, terminal = active_group_resolution(root, groups)
+                suffix = f" [{terminal}]" if terminal else ""
+                print(f"  {' -> '.join(chain)}{suffix}")
+        else:
+            print("  unavailable (no route roots)")
+    except Exception as error:
+        print(f"  unavailable ({error})")
+
+    # Network section
+    print()
+    print("\033[1m── Network ──────────────\033[0m")
+    try:
+        cfg = http_json("GET", "/configs")
+        print(f"  api:        \033[32mok\033[0m (127.0.0.1:9090)")
+        print(f"  mode:       {cfg.get('mode')}")
+        print(f"  mixed-port: {cfg.get('mixed-port')}")
+        tun = cfg.get("tun") if isinstance(cfg.get("tun"), dict) else {}
+        tun_enabled = tun.get("enable", False)
+        if tun_enabled:
+            print(f"  tun:        \033[32menabled\033[0m")
+        else:
+            print(f"  tun:        disabled")
+    except Exception as e:
+        print(f"  api:        \033[31mdown\033[0m ({e})")
+
+    print()
+
+
+def service_is_active():
+    return subprocess.run(
+        [SYSTEMCTL, "is-active", "--quiet", "mihomo.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def tun_enabled(config):
+    """Return the effective native tun.enable value from a config object."""
+    if not isinstance(config, dict):
+        die("bad Mihomo config response", EXIT_API_DOWN)
+    tun = config.get("tun")
+    if tun is None:
+        return False
+    if not isinstance(tun, dict):
+        die("Mihomo config 'tun' is not an object", EXIT_INVALID_INPUT)
+    value = tun.get("enable", False)
+    if not isinstance(value, bool):
+        die("Mihomo config 'tun.enable' is not boolean", EXIT_INVALID_INPUT)
+    return value
+
+
+def runtime_tun_enabled():
+    return tun_enabled(http_json("GET", "/configs"))
+
+
+def patch_runtime_tun(enabled):
+    """Change only the live TUN listener state through Mihomo's native API."""
+    http_json("PATCH", "/configs", {"tun": {"enable": enabled}})
+    if runtime_tun_enabled() != enabled:
+        die("Mihomo did not apply tun.enable", EXIT_GENERAL)
+
+
+def install_capture_config(capture_mode, cfg):
+    """Validate and commit capture-mode plus its generated config."""
+    ETC.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staged_cfg = _stage_text(CFG, dump_yaml(cfg), mode=0o600)
+    staged_mode = None
+    if capture_mode is not None:
+        staged_mode = _stage_text(
+            CAPTURE_MODE,
+            capture_mode + "\n",
+            mode=0o600,
+        )
+    try:
+        validate_config(staged_cfg)
+        if staged_mode is None:
+            CAPTURE_MODE.unlink(missing_ok=True)
+        else:
+            os.replace(staged_mode, CAPTURE_MODE)
+        os.replace(staged_cfg, CFG)
+    finally:
+        staged_cfg.unlink(missing_ok=True)
+        if staged_mode is not None:
+            staged_mode.unlink(missing_ok=True)
+
+
+def cmd_mode(args):
+    if args.value is None:
+        try:
+            enabled = runtime_tun_enabled()
+        except Exception:
+            need_root("reading capture mode while Mihomo is inactive")
+            enabled = tun_enabled(load_yaml(CFG))
+        print("tun" if enabled else "proxy")
+        return
+
+    if args.value not in {"tun", "proxy", "inherit"}:
+        die("mode must be: tun, proxy, or inherit", EXIT_INVALID_INPUT)
+    need_root("changing capture mode")
+
+    capture_mode = None if args.value == "inherit" else args.value
+    with operation_lock():
+        was_active = service_is_active()
+        previous_runtime = runtime_tun_enabled() if was_active else None
+        snapshots = snapshot_runtime_files()
+        runtime_change_attempted = False
+        try:
+            base_cfg = load_yaml(BASE_CFG)
+            cfg = build_config(
+                base_cfg,
+                get_controller_secret(create=True),
+                capture_mode,
+            )
+            desired_runtime = tun_enabled(cfg)
+            install_capture_config(capture_mode, cfg)
+            if was_active:
+                runtime_change_attempted = True
+                patch_runtime_tun(desired_runtime)
+        except (Exception, SystemExit):
+            try:
+                restore_runtime_files(snapshots)
+            except Exception as rollback_error:
+                print(
+                    f"warning: capture-mode file rollback failed: {rollback_error}",
+                    file=sys.stderr,
+                )
+            if runtime_change_attempted:
+                try:
+                    patch_runtime_tun(previous_runtime)
+                except (Exception, SystemExit) as rollback_error:
+                    print(
+                        f"warning: runtime TUN rollback failed: {rollback_error}",
+                        file=sys.stderr,
+                    )
+            raise
+
+    suffix = " (inherited from subscription)" if capture_mode is None else ""
+    print(f"mode switched to: {'tun' if desired_runtime else 'proxy'}{suffix}")
+
+
+def reload_runtime_config():
+    """Ask the running core to reload config through its native controller API."""
+    http_json(
+        "PUT",
+        "/configs?force=true",
+        {"path": str(CFG), "payload": ""},
+    )
+
+
+def validate_sub_url(url):
+    """Validate subscription URL. Returns (ok: bool, message: str)."""
+    headers = {"User-Agent": "mihomo/1.0"}
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return True, f"HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        code = e.code
+        e.close()
+        if code not in (403, 405, 501):
+            return False, f"HTTP {code}"
+    except Exception as e:
+        return False, str(e)
+
+    # Some subscription endpoints reject HEAD even though GET works.
+    try:
+        req = urllib.request.Request(
+            url,
+            method="GET",
+            headers={**headers, "Range": "bytes=0-0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as response:
+            response.read(1)
+            return True, f"HTTP {response.status}"
+    except urllib.error.HTTPError as error:
+        code = error.code
+        error.close()
+        return False, f"HTTP {code}"
+    except Exception as error:
+        return False, str(error)
+
+
+def cmd_sub_set(args):
+    need_root("setting subscription URL")
+
+    if args.url:
+        url = args.url
+    else:
+        url = getpass.getpass("Paste Mihomo/Clash subscription URL: ")
+
+    if not url.startswith(("http://", "https://")):
+        die("subscription URL must start with http:// or https://", EXIT_INVALID_INPUT)
+
+    # Validate URL
+    print("validating URL...", end="", flush=True)
+    ok, msg = validate_sub_url(url)
+    if ok:
+        print(f"\r  \033[32m\033[1m✓\033[0m URL reachable ({msg})")
+    else:
+        print(f"\r  \033[31m\033[1m✗\033[0m URL unreachable ({msg})")
+        if not sys.stdin.isatty():
+            die("URL not reachable and running non-interactively", EXIT_INVALID_INPUT)
+        answer = input("  Save anyway? [y/N] ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("  aborted")
+            raise SystemExit(EXIT_OK)
+
+    with operation_lock():
+        subs_data = load_subscriptions()
+        active = subs_data.get("active") or "default"
+        subs = subs_data.setdefault("subscriptions", {})
+        subs[active] = {"url": url.strip()}
+        subs_data["active"] = active
+        save_subscriptions(subs_data)
+
+    print(f"  saved subscription '{active}': {SUB_URL}")
+
+
+def cmd_sub_list(args):
+    subs_data = load_subscriptions()
+    active = subs_data.get("active", "")
+    subs = subs_data.get("subscriptions", {})
+    if not subs:
+        print("No subscriptions configured. Run: sudo mihomoctl sub add <name> <url>")
+        return
+
+    print(f"\n  {'':<2} {'NAME':<20} {'URL'}")
+    print(f"  {'-'*60}")
+    for name, info in subs.items():
+        is_active = (name == active)
+        marker = "* " if is_active else "  "
+        name_col = f"\033[1m\033[32m{name}\033[0m" if is_active else name
+        url = redact_url(info.get("url", "")) if isinstance(info, dict) else ""
+        pad = " " * max(0, 20 - len(name))
+        print(f"  {marker}{name_col}{pad} {url}")
+    print()
+
+
+def cmd_sub_add(args):
+    need_root("adding subscription")
+    name = args.name.strip()
+    if not re.match(r"^[a-zA-Z0-9_\-]+$", name):
+        die("subscription name must only contain alphanumeric characters, hyphens, and underscores", EXIT_INVALID_INPUT)
+
+    if args.url:
+        url = args.url.strip()
+    else:
+        if sys.stdin.isatty():
+            url = getpass.getpass(f"Paste URL for subscription '{name}': ").strip()
+        else:
+            die("subscription URL required", EXIT_INVALID_INPUT)
+
+    if not url.startswith(("http://", "https://")):
+        die("subscription URL must start with http:// or https://", EXIT_INVALID_INPUT)
+
+    print("validating URL...", end="", flush=True)
+    ok, msg = validate_sub_url(url)
+    if ok:
+        print(f"\r  \033[32m\033[1m✓\033[0m URL reachable ({msg})")
+    else:
+        print(f"\r  \033[31m\033[1m✗\033[0m URL unreachable ({msg})")
+        if not sys.stdin.isatty():
+            die("URL not reachable and running non-interactively", EXIT_INVALID_INPUT)
+        answer = input("  Save anyway? [y/N] ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("  aborted")
+            raise SystemExit(EXIT_OK)
+
+    make_active = False
+    with operation_lock():
+        subs_data = load_subscriptions()
+        subs = subs_data.setdefault("subscriptions", {})
+        subs[name] = {"url": url}
+        make_active = getattr(args, "use", False) or not subs_data.get("active")
+        if make_active:
+            subs_data["active"] = name
+        save_subscriptions(subs_data)
+
+    print(f"  added subscription: {name}")
+    if make_active:
+        print(f"  active subscription set to: {name}")
+        if getattr(args, "use", False):
+            cmd_sub_update(args)
+
+
+def cmd_sub_use(args):
+    need_root("switching subscription")
+    name = args.name.strip()
+    with operation_lock():
+        subs_data = load_subscriptions()
+        subs = subs_data.get("subscriptions", {})
+        if name not in subs:
+            die(f"subscription '{name}' not found. Run: mihomoctl sub list", EXIT_NOT_FOUND)
+        subs_data["active"] = name
+        save_subscriptions(subs_data)
+    print(f"switched active subscription to '{name}'")
+    cmd_sub_update(args)
+
+
+def cmd_sub_remove(args):
+    need_root("removing subscription")
+    name = args.name.strip()
+    with operation_lock():
+        subs_data = load_subscriptions()
+        subs = subs_data.get("subscriptions", {})
+        if name not in subs:
+            die(f"subscription '{name}' not found", EXIT_NOT_FOUND)
+        del subs[name]
+        if subs_data.get("active") == name:
+            remaining = list(subs.keys())
+            subs_data["active"] = remaining[0] if remaining else ""
+            if subs_data["active"]:
+                print(f"  active subscription reset to '{subs_data['active']}'")
+        save_subscriptions(subs_data)
+    print(f"  removed subscription: {name}")
+
+
+def cmd_sub_update(args):
+    need_root("updating subscription")
+
+    target_name = getattr(args, "name", None)
+    active_name, url = get_active_sub_info(target_name)
+
+    if not url:
+        die("subscription URL missing. Run: sudo mihomoctl sub add <name> <url>", EXIT_NOT_FOUND)
+
+    print(f"downloading subscription{' (' + active_name + ')' if active_name else ''}...")
+    req = urllib.request.Request(url, headers={"User-Agent": "mihomo/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            raw_content = response.read(MAX_SUBSCRIPTION_BYTES + 1)
+    except (urllib.error.URLError, UnicodeDecodeError, OSError) as error:
+        die(f"download failed: {error}", EXIT_API_DOWN)
+    if len(raw_content) > MAX_SUBSCRIPTION_BYTES:
+        die("downloaded subscription is too large", EXIT_INVALID_INPUT)
+    try:
+        content = raw_content.decode("utf-8")
+    except UnicodeDecodeError as error:
+        die(f"downloaded subscription is not UTF-8: {error}", EXIT_INVALID_INPUT)
+
+    try:
+        data = yaml.safe_load(content)
+    except yaml.YAMLError as error:
+        die(f"downloaded subscription is invalid YAML: {error}", EXIT_INVALID_INPUT)
+    if not isinstance(data, dict):
+        die("downloaded subscription is not a YAML object", EXIT_INVALID_INPUT)
+
+    if not any(k in data for k in ("proxies", "proxy-providers", "proxy-groups", "rules")):
+        die("downloaded file does not look like a Mihomo/Clash YAML config", EXIT_INVALID_INPUT)
+
+    with operation_lock():
+        subs_data = load_subscriptions()
+        if target_name and target_name in subs_data.get("subscriptions", {}):
+            subs_data["active"] = target_name
+            save_subscriptions(subs_data)
+        elif not subs_data.get("active") and active_name:
+            subs_data["active"] = active_name
+            save_subscriptions(subs_data)
+
+        was_active = service_is_active()
+        snapshots = snapshot_runtime_files()
+        committed = False
+        try:
+            install_subscription(content, data)
+            committed = True
+            if was_active:
+                reload_runtime_config()
+        except (Exception, SystemExit):
+            if committed:
+                try:
+                    restore_runtime_files(snapshots)
+                    if was_active:
+                        reload_runtime_config()
+                except (Exception, SystemExit) as rollback_error:
+                    print(
+                        f"warning: subscription rollback failed: {rollback_error}",
+                        file=sys.stderr,
+                    )
+            raise
+
+        print(f"saved: {BASE_CFG}")
+        print(f"generated: {CFG}")
+
+    print("subscription updated")
+
+
+def cmd_restart(args):
+    need_root("restarting mihomo")
+    with operation_lock():
+        was_active = service_is_active()
+        snapshots = snapshot_runtime_files()
+        restart_attempted = False
+        try:
+            generate_config()
+            restart_attempted = True
+            subprocess.run([SYSTEMCTL, "restart", "mihomo.service"], check=True)
+        except (Exception, SystemExit):
+            try:
+                restore_runtime_files(snapshots)
+                if restart_attempted and was_active:
+                    subprocess.run(
+                        [SYSTEMCTL, "restart", "mihomo.service"], check=True
+                    )
+            except (Exception, SystemExit) as rollback_error:
+                print(
+                    f"warning: restart rollback failed: {rollback_error}",
+                    file=sys.stderr,
+                )
+            raise
+    print("mihomo restarted")
+
+
+def cmd_sub_cycle(args):
+    need_root("changing update cycle")
+
+    current = "6h"
+    try:
+        content = TIMER_UNIT.read_text(encoding="utf-8")
+        m = re.search(r"OnUnitActiveSec=(.+)", content)
+        if m:
+            current = m.group(1).strip()
+    except OSError:
+        content = ""
+
+    choices = ["1h", "2h", "4h", "6h", "12h", "24h", "custom"]
+    options = [
+        (f"{'* ' if choice == current else '  '}{choice}", choice)
+        for choice in choices
+    ]
+
+    choice = fzf_select_value(options, "update cycle> ")
+    if choice is None:
+        raise SystemExit(EXIT_OK)
+
+    if choice == "custom":
+        if sys.stdin.isatty():
+            choice = input("Enter interval (e.g., 30m, 2h, 1d): ").strip()
+            if not choice:
+                print("  aborted")
+                raise SystemExit(EXIT_OK)
+        else:
+            die("custom interval requires interactive terminal", EXIT_INVALID_INPUT)
+
+    # Parse interval to systemd format
+    # Supported: Xm, Xh, Xd
+    if not re.fullmatch(r"[1-9][0-9]*[mhd]", choice):
+        die("interval must look like 30m, 2h, or 1d", EXIT_INVALID_INPUT)
+
+    # Update timer unit
+    with operation_lock():
+        try:
+            content = TIMER_UNIT.read_text(encoding="utf-8")
+        except OSError as error:
+            die(f"cannot read {TIMER_UNIT}: {error}", EXIT_GENERAL)
+        new_content, replacements = re.subn(
+            r"OnUnitActiveSec=.*",
+            f"OnUnitActiveSec={choice}",
+            content,
+            count=1,
+        )
+        if replacements != 1:
+            die(f"OnUnitActiveSec not found in {TIMER_UNIT}", EXIT_INVALID_INPUT)
+
+        was_active = subprocess.run(
+            [SYSTEMCTL, "is-active", "--quiet", "mihomo-update.timer"]
+        ).returncode == 0
+        atomic_write_text(TIMER_UNIT, new_content, mode=0o644)
+        try:
+            subprocess.run([SYSTEMCTL, "daemon-reload"], check=True)
+            if was_active:
+                subprocess.run(
+                    [SYSTEMCTL, "restart", "mihomo-update.timer"], check=True
+                )
+        except Exception as error:
+            try:
+                atomic_write_text(TIMER_UNIT, content, mode=0o644)
+                subprocess.run([SYSTEMCTL, "daemon-reload"], check=True)
+                if was_active:
+                    subprocess.run(
+                        [SYSTEMCTL, "restart", "mihomo-update.timer"], check=True
+                    )
+            except Exception as rollback_error:
+                print(
+                    f"warning: timer rollback failed: {rollback_error}",
+                    file=sys.stderr,
+                )
+            die(f"failed to update timer: {error}", EXIT_GENERAL)
+
+    print(f"  update cycle set to: {choice}")
+
+
+def cmd_logs(args):
+    try:
+        subprocess.run(["journalctl", "-u", "mihomo.service", "-f", "-o", "cat"])
+    except KeyboardInterrupt:
+        print()
+        return
+
+
+def _apply_extra_rules_change():
+    """Regenerate config with current overlay and reload the live core."""
+    with operation_lock():
+        was_active = service_is_active()
+        snapshots = snapshot_runtime_files()
+        committed = False
+        try:
+            generate_config()
+            committed = True
+            if was_active:
+                reload_runtime_config()
+        except (Exception, SystemExit):
+            if committed:
+                try:
+                    restore_runtime_files(snapshots)
+                    if was_active:
+                        reload_runtime_config()
+                except (Exception, SystemExit) as rollback_error:
+                    print(
+                        f"warning: overlay-rules rollback failed: {rollback_error}",
+                        file=sys.stderr,
+                    )
+            raise
+
+
+def cmd_rules_list(args):
+    rules = load_extra_rules()
+    if not rules:
+        print("  (no overlay rules)")
+        return
+    for rule in rules:
+        print(f"  {rule}")
+
+
+def cmd_rules_add(args):
+    need_root("adding overlay rule")
+    added = []
+    with operation_lock():
+        rules = load_extra_rules()
+        for rule in args.rules:
+            rule = rule.strip()
+            if not rule:
+                continue
+            if rule not in rules:
+                rules.append(rule)
+                added.append(rule)
+        atomic_write_text(
+            extra_rules_file(),
+            dump_yaml({"rules": rules}),
+            mode=0o600,
+        )
+    _apply_extra_rules_change()
+    if not added:
+        print("  rules already present")
+        return
+    for rule in added:
+        print(f"  added: {rule}")
+
+
+def cmd_rules_clear(args):
+    need_root("clearing overlay rules")
+    with operation_lock():
+        extra_rules_file().unlink(missing_ok=True)
+    _apply_extra_rules_change()
+    print("  cleared overlay rules")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="mihomoctl")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+
+    group = sub.add_parser("group")
+    group_sub = group.add_subparsers(dest="group_cmd", required=True)
+    group_list = group_sub.add_parser("list")
+    group_list.add_argument("--all", action="store_true")
+    group_list.set_defaults(fn=cmd_group_list)
+    group_show = group_sub.add_parser("show")
+    group_show.add_argument("group")
+    group_show.set_defaults(fn=cmd_group_show)
+    group_select = group_sub.add_parser("select")
+    group_select.add_argument("group")
+    group_select.add_argument("member")
+    group_select.set_defaults(fn=cmd_group_select)
+    group_pin = group_sub.add_parser("pin")
+    group_pin.add_argument("group")
+    group_pin.add_argument("member")
+    group_pin.set_defaults(fn=cmd_group_pin)
+    group_unpin = group_sub.add_parser("unpin")
+    group_unpin.add_argument("group")
+    group_unpin.set_defaults(fn=cmd_group_unpin)
+
+    route = sub.add_parser("route")
+    route_sub = route.add_subparsers(dest="route_cmd", required=True)
+    route_status = route_sub.add_parser("status")
+    route_status.add_argument("roots", nargs="*")
+    route_status.set_defaults(fn=cmd_route_status)
+    route_pick = route_sub.add_parser("pick")
+    route_pick.add_argument("root", nargs="?")
+    route_pick.set_defaults(fn=cmd_route_pick)
+
+    proxy = sub.add_parser("proxy")
+    proxy_sub = proxy.add_subparsers(dest="proxy_cmd", required=True)
+    proxy_test = proxy_sub.add_parser("test")
+    proxy_test.add_argument("targets", nargs="+")
+    proxy_test.add_argument("--all", action="store_true")
+    proxy_test.set_defaults(fn=cmd_proxy_test)
+    proxy_import = proxy_sub.add_parser("import")
+    proxy_import.add_argument("uri", nargs="?")
+    proxy_import.add_argument("--name", help="custom name for the proxy")
+    proxy_import.set_defaults(fn=cmd_proxy_import)
+    proxy_add = proxy_sub.add_parser("add")
+    proxy_add.add_argument("uri", nargs="?")
+    proxy_add.add_argument("--name", help="custom name for the proxy")
+    proxy_add.set_defaults(fn=cmd_proxy_import)
+    proxy_list = proxy_sub.add_parser("list")
+    proxy_list.set_defaults(fn=cmd_proxy_list)
+    proxy_remove = proxy_sub.add_parser("remove")
+    proxy_remove.add_argument("name")
+    proxy_remove.set_defaults(fn=cmd_proxy_remove)
+
+    sub.add_parser("enable").set_defaults(fn=cmd_enable)
+    sub.add_parser("disable").set_defaults(fn=cmd_disable)
+
+    mode = sub.add_parser("mode")
+    mode.add_argument("value", nargs="?", choices=("tun", "proxy", "inherit"))
+    mode.set_defaults(fn=cmd_mode)
+
+    s = sub.add_parser("sub")
+    ssub = s.add_subparsers(dest="sub_cmd", required=True)
+
+    ss_list = ssub.add_parser("list")
+    ss_list.set_defaults(fn=cmd_sub_list)
+
+    ss_add = ssub.add_parser("add")
+    ss_add.add_argument("name")
+    ss_add.add_argument("url", nargs="?")
+    ss_add.add_argument("--use", action="store_true", help="immediately switch to this subscription")
+    ss_add.set_defaults(fn=cmd_sub_add)
+
+    ss_use = ssub.add_parser("use")
+    ss_use.add_argument("name")
+    ss_use.set_defaults(fn=cmd_sub_use)
+
+    ss_remove = ssub.add_parser("remove")
+    ss_remove.add_argument("name")
+    ss_remove.set_defaults(fn=cmd_sub_remove)
+
+    ss = ssub.add_parser("set")
+    ss.add_argument("url", nargs="?")
+    ss.set_defaults(fn=cmd_sub_set)
+
+    su = ssub.add_parser("update")
+    su.add_argument("name", nargs="?")
+    su.set_defaults(fn=cmd_sub_update)
+
+    sc = ssub.add_parser("cycle")
+    sc.set_defaults(fn=cmd_sub_cycle)
+
+    sub.add_parser("restart").set_defaults(fn=cmd_restart)
+    sub.add_parser("logs").set_defaults(fn=cmd_logs)
+
+    rules = sub.add_parser("rules")
+    rules_sub = rules.add_subparsers(dest="rules_cmd", required=True)
+    rules_sub.add_parser("list").set_defaults(fn=cmd_rules_list)
+    rules_add = rules_sub.add_parser("add")
+    rules_add.add_argument("rules", nargs="+")
+    rules_add.set_defaults(fn=cmd_rules_add)
+    rules_sub.add_parser("clear").set_defaults(fn=cmd_rules_clear)
+
+    args = p.parse_args()
+    try:
+        args.fn(args)
+    except urllib.error.HTTPError as error:
+        code = error.code
+        error.close()
+        if code in {401, 403}:
+            die(
+                "mihomo API authentication failed; regenerate config with sudo mihomoctl restart",
+                EXIT_AUTH_FAILED,
+            )
+        die(f"mihomo API request failed with HTTP {code}", EXIT_API_DOWN)
+    except urllib.error.URLError as error:
+        die(f"mihomo API is unavailable: {error.reason}", EXIT_API_DOWN)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        die(f"mihomo API returned an invalid response: {error}", EXIT_API_DOWN)
+    except subprocess.CalledProcessError as error:
+        command = error.cmd if isinstance(error.cmd, str) else " ".join(error.cmd)
+        die(f"command failed with exit {error.returncode}: {command}", EXIT_GENERAL)
+    except FileNotFoundError as error:
+        die(f"required file or command not found: {error}", EXIT_DEPENDENCY)
+    except PermissionError as error:
+        die(f"permission denied: {error}", EXIT_DEPENDENCY)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        raise SystemExit(130)
+
+
+if __name__ == "__main__":
+    main()

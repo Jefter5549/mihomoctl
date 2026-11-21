@@ -5,12 +5,13 @@ _mihomoctl_completions() {
     local cur prev
     _init_completion || return
 
-    local commands="status group route proxy mode enable disable sub restart logs"
+    local commands="status group route proxy mode enable disable sub restart logs rules"
     local subcommands_group="list show select pin unpin"
     local subcommands_route="status pick"
-    local subcommands_proxy="test"
+    local subcommands_proxy="test import add list remove"
     local values_mode="tun proxy inherit"
-    local subcommands_sub="set update cycle"
+    local subcommands_sub="set update cycle add list use remove"
+    local subcommands_rules="list add clear"
 
     # Complete subcommand names
     if [[ ${COMP_CWORD} -eq 1 ]]; then
@@ -48,9 +49,14 @@ _mihomoctl_completions() {
         sub)
             if [[ ${COMP_CWORD} -eq 2 ]]; then
                 COMPREPLY=($(compgen -W "$subcommands_sub" -- "$cur"))
-            elif [[ ${COMP_CWORD} -eq 3 && "${COMP_WORDS[2]}" == "set" ]]; then
+            elif [[ ${COMP_CWORD} -eq 3 && ("${COMP_WORDS[2]}" == "set" || "${COMP_WORDS[2]}" == "add") ]]; then
                 # Complete URLs (basic http/https)
                 COMPREPLY=($(compgen -W "http:// https://" -- "$cur"))
+            fi
+            ;;
+        rules)
+            if [[ ${COMP_CWORD} -eq 2 ]]; then
+                COMPREPLY=($(compgen -W "$subcommands_rules" -- "$cur"))
             fi
             ;;
     esac

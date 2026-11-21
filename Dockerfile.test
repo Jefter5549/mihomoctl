@@ -1,12 +1,18 @@
 FROM python:3.11-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3-yaml \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash make \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir pyyaml
 
 WORKDIR /app
 
 COPY src/ src/
+COPY lib/ lib/
+COPY systemd/ systemd/
 COPY tests/ tests/
+COPY Makefile install.sh README.md README.ru.md LICENSE ./
+
+ENV PYTHONPATH=/app/src
 
 CMD ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]

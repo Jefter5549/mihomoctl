@@ -1,3 +1,4 @@
+CODEX_WORK_NOTES.md
 __pycache__/
 *.pyc
 *.pyo
@@ -16,5 +17,3 @@ state.json
 *.egg-info/
 htmlcov/
 .coverage
-tests/
-Dockerfile.test
