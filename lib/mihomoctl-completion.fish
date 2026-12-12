@@ -22,7 +22,7 @@ complete -c mihomoctl -n "__fish_seen_subcommand_from group; and __fish_seen_sub
 complete -c mihomoctl -n "__fish_seen_subcommand_from route; and not __fish_seen_subcommand_from status pick" -a "status pick"
 complete -c mihomoctl -n "__fish_seen_subcommand_from proxy; and not __fish_seen_subcommand_from test import add list remove" -a "test import add list remove"
 complete -c mihomoctl -n "__fish_seen_subcommand_from proxy; and __fish_seen_subcommand_from test" -l all -d "Test all leaf proxies under group targets"
-complete -c mihomoctl -n "__fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from list add clear" -a "list add clear"
+complete -c mihomoctl -n "__fish_seen_subcommand_from rules; and not __fish_seen_subcommand_from list add remove clear" -a "list add remove clear"
 
 # Host capture mode values
 complete -c mihomoctl -n "__fish_seen_subcommand_from mode" -a "tun" -d "Enable TUN capture"

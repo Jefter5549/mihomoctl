@@ -2082,6 +2082,36 @@ def cmd_rules_add(args):
         print(f"  added: {rule}")
 
 
+def cmd_rules_remove(args):
+    need_root("removing overlay rule")
+    removed = []
+    with operation_lock():
+        rules = load_extra_rules()
+        for rule in args.rules:
+            rule = rule.strip()
+            if not rule:
+                continue
+            if rule in rules:
+                rules = [existing for existing in rules if existing != rule]
+                removed.append(rule)
+        if removed:
+            path = extra_rules_file()
+            if rules:
+                atomic_write_text(
+                    path,
+                    dump_yaml({"rules": rules}),
+                    mode=0o600,
+                )
+            else:
+                path.unlink(missing_ok=True)
+    if not removed:
+        print("  no matching rules")
+        return
+    _apply_extra_rules_change()
+    for rule in removed:
+        print(f"  removed: {rule}")
+
+
 def cmd_rules_clear(args):
     need_root("clearing overlay rules")
     with operation_lock():
@@ -2193,6 +2223,9 @@ def main():
     rules_add = rules_sub.add_parser("add")
     rules_add.add_argument("rules", nargs="+")
     rules_add.set_defaults(fn=cmd_rules_add)
+    rules_remove = rules_sub.add_parser("remove", aliases=["rm"])
+    rules_remove.add_argument("rules", nargs="+")
+    rules_remove.set_defaults(fn=cmd_rules_remove)
     rules_sub.add_parser("clear").set_defaults(fn=cmd_rules_clear)
 
     args = p.parse_args()

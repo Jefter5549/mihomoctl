@@ -11,7 +11,7 @@ _mihomoctl_completions() {
     local subcommands_proxy="test import add list remove"
     local values_mode="tun proxy inherit"
     local subcommands_sub="set update cycle add list use remove"
-    local subcommands_rules="list add clear"
+    local subcommands_rules="list add remove clear"
 
     # Complete subcommand names
     if [[ ${COMP_CWORD} -eq 1 ]]; then

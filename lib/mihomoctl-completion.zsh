@@ -62,6 +62,7 @@ _mihomoctl() {
     rules_commands=(
         'list:List overlay rules'
         'add:Add one or more overlay rules'
+        'remove:Remove one or more overlay rules'
         'clear:Clear all overlay rules'
     )
 

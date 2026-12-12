@@ -1142,6 +1142,59 @@ class TestControllerSecurity(unittest.TestCase):
         self.assertNotIn("secret", redacted)
 
 
+class TestRulesRemove(unittest.TestCase):
+    def test_remove_deletes_only_named_overlay_rule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            etc = root / "mihomo"
+            etc.mkdir()
+            overlay = etc / "extra-rules.yaml"
+            overlay.write_text(
+                "rules:\n"
+                "- DOMAIN,example.com,DIRECT\n"
+                "- GEOSITE,openai,DIRECT\n"
+                "- IP-CIDR,203.0.113.0/24,DIRECT,no-resolve\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(mihomoctl, "ETC", etc), \
+                    patch.object(mihomoctl, "VAR", root / "var"), \
+                    patch.object(mihomoctl, "need_root"), \
+                    patch.object(mihomoctl, "_apply_extra_rules_change") as refresh:
+                mihomoctl.cmd_rules_remove(
+                    Namespace(rules=["GEOSITE,openai,DIRECT"])
+                )
+
+            self.assertEqual(
+                mihomoctl.load_yaml(overlay)["rules"],
+                [
+                    "DOMAIN,example.com,DIRECT",
+                    "IP-CIDR,203.0.113.0/24,DIRECT,no-resolve",
+                ],
+            )
+            refresh.assert_called_once_with()
+
+    def test_remove_unknown_rule_does_not_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            etc = root / "mihomo"
+            etc.mkdir()
+            overlay = etc / "extra-rules.yaml"
+            original = "rules:\n- DOMAIN,example.com,DIRECT\n"
+            overlay.write_text(original, encoding="utf-8")
+
+            with patch.object(mihomoctl, "ETC", etc), \
+                    patch.object(mihomoctl, "VAR", root / "var"), \
+                    patch.object(mihomoctl, "need_root"), \
+                    patch.object(mihomoctl, "_apply_extra_rules_change") as refresh:
+                mihomoctl.cmd_rules_remove(
+                    Namespace(rules=["GEOSITE,openai,DIRECT"])
+                )
+
+            self.assertEqual(overlay.read_text(encoding="utf-8"), original)
+            refresh.assert_not_called()
+
+
 class TestWaitApiAndCliErrors(unittest.TestCase):
     @patch("mihomoctl.http_json", return_value={"version": "v1.19.28"})
     def test_wait_api_returns_version(self, _mock_http):
